@@ -1,34 +1,50 @@
-import pandas as pd
 
-# 1. Load datasets
-orders = pd.read_csv("data/processed/delivered_orders.csv")
-since_launch = pd.read_csv("data/processed/orders_since_launch.csv")
+import pandas as pd
+from pathlib import Path
+
+# ==========================================
+# STEP 1: LOAD DATASETS
+# ==========================================
+
+orders = pd.read_csv("data/processed/orders_since_launch.csv")
 rider_cost = pd.read_csv("data/raw/cost_rider_by_hour.csv")
 stores = pd.read_csv("data/raw/stores.csv")
 
-# 2. Convert timestamps to IST
+# Convert timestamps to IST
 orders["created_at_ist"] = pd.to_datetime(
     orders["created_at_ist"], utc=True
 ).dt.tz_convert("Asia/Kolkata")
 
-since_launch["created_at_ist"] = pd.to_datetime(
-    since_launch["created_at_ist"], utc=True
-).dt.tz_convert("Asia/Kolkata")
+# Keep delivered orders only
+orders = orders[
+    orders["status"].str.upper() == "DELIVERED"
+].copy()
 
-# 3. Calculate the number of nights in the analysis period
-start_date = since_launch["created_at_ist"].min().date()
-end_date = since_launch["created_at_ist"].max().date()
+print("Delivered orders since launch:", len(orders))
+
+# ==========================================
+# STEP 2: CALCULATE ANALYSIS PERIOD
+# ==========================================
+
+start_date = orders["created_at_ist"].min().date()
+end_date = orders["created_at_ist"].max().date()
 
 total_nights = (end_date - start_date).days + 1
 
 print("Analysis nights:", total_nights)
 
-# 4. Select night orders
+# ==========================================
+# STEP 3: SELECT NIGHT ORDERS
+# ==========================================
+
 night_orders = orders[
     orders["order_period"] == "Night"
 ].copy()
 
-# 5. Normalize city names
+# ==========================================
+# STEP 4: NORMALIZE CITY NAMES
+# ==========================================
+
 city_mapping = {
     "bengaluru": "Bengaluru",
     "bangalore": "Bengaluru",
@@ -42,60 +58,90 @@ city_mapping = {
 }
 
 night_orders["city"] = (
-    night_orders["city"].astype(str).str.strip().str.lower()
+    night_orders["city"]
+    .astype(str)
+    .str.strip()
+    .str.lower()
     .map(city_mapping)
     .fillna(night_orders["city"])
 )
 
 stores["city"] = (
-    stores["city"].astype(str).str.strip().str.lower()
+    stores["city"]
+    .astype(str)
+    .str.strip()
+    .str.lower()
     .map(city_mapping)
     .fillna(stores["city"])
 )
 
-# 6. Calculate rider cost using order hour
+# ==========================================
+# STEP 5: CALCULATE RIDER COST
+# ==========================================
+
 night_orders["hour"] = night_orders["created_at_ist"].dt.hour
 
-night_orders = night_orders.merge(
-    rider_cost[["hour", "rider_cost_per_order"]],
-    on="hour",
-    how="left"
+rider_cost_map = rider_cost.set_index(
+    "hour"
+)["rider_cost_per_order"]
+
+night_orders["rider_cost"] = (
+    night_orders["hour"].map(rider_cost_map)
 )
 
-print("Missing rider costs:", night_orders["rider_cost_per_order"].isna().sum())
+if night_orders["rider_cost"].isna().any():
+    raise ValueError("Some night orders have missing rider costs.")
 
-# 7. Calculate contribution margin per order
+print("Missing rider costs:", night_orders["rider_cost"].isna().sum())
+
+# ==========================================
+# STEP 6: CALCULATE VARIABLE CONTRIBUTION
+# ==========================================
+
 night_orders["net_revenue"] = (
     0.22 * (night_orders["gmv"] - night_orders["discount"])
     + night_orders["delivery_fee"]
 )
 
+night_orders["packaging_cost"] = 7.0
+
 night_orders["contribution_margin"] = (
     night_orders["net_revenue"]
-    - night_orders["rider_cost_per_order"]
-    - 7
+    - night_orders["rider_cost"]
+    - night_orders["packaging_cost"]
 )
 
-# 8. Calculate variable contribution margin city-wise
+# ==========================================
+# STEP 7: CITY-WISE VARIABLE MARGIN
+# ==========================================
+
 city_margin = night_orders.groupby("city").agg(
     night_orders=("order_id", "count"),
     variable_margin=("contribution_margin", "sum")
 ).reset_index()
 
-# 9. Calculate night-enabled stores in each city
+# ==========================================
+# STEP 8: NIGHT-ENABLED STORES BY CITY
+# ==========================================
+
 night_stores = stores[
-    stores["night_enabled"].astype(str).str.lower().isin(
-        ["true", "1", "yes"]
-    )
+    stores["night_enabled"]
+    .astype(str)
+    .str.strip()
+    .str.lower()
+    .isin(["true", "1", "yes"])
 ]
 
 store_counts = (
-    night_stores.groupby("city")
-    .size()
+    night_stores.groupby("city")["store_id"]
+    .count()
     .reset_index(name="night_enabled_stores")
 )
 
-# 10. Calculate fixed operating cost
+# ==========================================
+# STEP 9: CALCULATE FIXED NIGHT STORE COST
+# ==========================================
+
 city_margin = city_margin.merge(
     store_counts,
     on="city",
@@ -107,30 +153,43 @@ city_margin["night_enabled_stores"] = (
 )
 
 city_margin["store_operating_cost"] = (
-    city_margin["night_enabled_stores"] * total_nights * 2300
+    city_margin["night_enabled_stores"]
+    * total_nights
+    * 2300.0
 )
 
-# 11. Calculate final margin per night order
+# ==========================================
+# STEP 10: FINAL CONTRIBUTION MARGIN
+# ==========================================
+
 city_margin["total_margin"] = (
     city_margin["variable_margin"]
     - city_margin["store_operating_cost"]
 )
 
 city_margin["margin_per_night_order"] = (
-    city_margin["total_margin"] / city_margin["night_orders"]
+    city_margin["total_margin"]
+    / city_margin["night_orders"]
 )
 
-# 12. Sort and save results
+# Sort from most negative to least negative
 city_margin = city_margin.sort_values(
     "margin_per_night_order"
 )
 
+# ==========================================
+# STEP 11: DISPLAY AND SAVE RESULTS
+# ==========================================
+
+output_dir = Path("data/processed")
+output_dir.mkdir(parents=True, exist_ok=True)
+
 city_margin.to_csv(
-    "data/processed/q7_city_night_margin.csv",
+    output_dir / "q7_city_night_margin.csv",
     index=False
 )
 
 print("\n--- Q7: City-wise Night Contribution Margin ---")
-print(city_margin.to_string(index=False))
+print(city_margin.round(2).to_string(index=False))
 
 print("\nQ7 results saved successfully!")

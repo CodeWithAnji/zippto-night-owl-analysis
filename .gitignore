@@ -224,3 +224,6 @@ __marimo__/
 
 # Ignore original assessment datasets
 data/raw/
+
+git config user.name "CodeWithAnji"
+git config user.email "anjaneyuluganta22@gmail.com"
