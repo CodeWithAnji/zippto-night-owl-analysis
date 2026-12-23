@@ -1,8 +1,12 @@
 import pandas as pd
 
 # 1. Load datasets
-orders = pd.read_csv("data/processed/delivered_orders.csv")
+# 1. Load datasets
+orders = pd.read_csv("data/processed/orders_since_launch.csv")
 experiment = pd.read_csv("data/raw/experiment_assignment.csv")
+print("Total loaded orders:", len(orders))
+print("Earliest order:", orders["created_at_ist"].min())
+print("Latest order:", orders["created_at_ist"].max())
 
 # 2. Filter night orders
 night_orders = orders[

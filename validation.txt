@@ -1,0 +1,1463 @@
+ZIP PTO NIGHT OWL - FINAL VALIDATION
+
+========== ALL PYTHON SCRIPTS ==========
+
+========== 01_data_loading_cleaning.py ==========
+import pandas as pd
+import json
+
+# Load CSV datasets
+orders = pd.read_csv("data/raw/orders.csv")
+customers = pd.read_csv("data/raw/customers.csv")
+stores = pd.read_csv("data/raw/stores.csv")
+riders = pd.read_csv("data/raw/riders.csv")
+experiment = pd.read_csv("data/raw/experiment_assignment.csv")
+rider_cost = pd.read_csv("data/raw/cost_rider_by_hour.csv")
+
+# Load JSON dataset
+with open("data/raw/cost_sheet.json", "r") as file:
+    cost_sheet = json.load(file)
+
+print("All 7 datasets loaded successfully")
+
+# Check rows and columns
+datasets = {
+    "Orders": orders,
+    "Customers": customers,
+    "Stores": stores,
+    "Riders": riders,
+    "Experiment": experiment,
+    "Rider Cost": rider_cost
+}
+
+for name, df in datasets.items():
+    print("\n", name)
+    print("Rows:", df.shape[0])
+    print("Columns:", df.shape[1])
+    print("Column names:", df.columns.tolist())
+
+
+# Check missing values
+for name, df in datasets.items():
+    print("\n", name)
+    print("Missing values:")
+    print(df.isnull().sum())
+
+# Duplicate check
+print("\n--- Duplicate Check ---")
+
+print("Total rows:", len(orders))
+
+print("Duplicate rows:", orders.duplicated().sum())
+
+print("Duplicate order IDs:", orders["order_id"].duplicated().sum())
+
+# Remove exact duplicate rows
+orders_clean = orders.drop_duplicates().copy()
+
+print("\n--- After Removing Exact Duplicates ---")
+print("Original rows:", len(orders))
+print("Cleaned rows:", len(orders_clean))
+print("Rows removed:", len(orders) - len(orders_clean))
+
+print("Remaining duplicate order IDs:",
+      orders_clean["order_id"].duplicated().sum())
+
+# Find records with repeated order IDs
+duplicates = orders_clean[
+    orders_clean["order_id"].duplicated(keep=False)
+]
+
+# Show all records for the first repeated order ID
+first_id = duplicates["order_id"].iloc[0]
+
+print("\n--- Repeated Order Example ---")
+print(
+    duplicates[duplicates["order_id"] == first_id]
+    .to_string(index=False)
+)
+
+# Check source systems for repeated orders
+print("\n--- Duplicate Source Analysis ---")
+
+print(duplicates["source_system"].value_counts())
+
+print("\n--- Duplicate Order Status ---")
+
+print(duplicates["status"].value_counts())
+
+# Check whether repeated IDs have different order details
+columns_to_check = [
+    "customer_id", "store_id", "rider_id", "status",
+    "gmv", "discount", "delivery_fee"
+]
+
+for column in columns_to_check:
+    conflicts = duplicates.groupby("order_id")[column].nunique()
+    print(column, "conflicting IDs:", (conflicts > 1).sum())
+
+
+# Prefer app records when an order ID appears more than once
+orders_clean = (
+    orders_clean
+    .assign(priority=orders_clean["source_system"].map(
+        {"app": 0, "legacy_pos": 1}
+    ).fillna(2))
+    .sort_values("priority", kind="stable")
+    .drop_duplicates(subset="order_id", keep="first")
+    .drop(columns="priority")
+    .copy()
+)
+
+print("\n--- After Removing Repeated IDs ---")
+print("Rows remaining:", len(orders_clean))
+print("Duplicate order IDs:", orders_clean["order_id"].duplicated().sum())
+
+# Check test orders
+print("\n--- Test Order Check ---")
+
+print(orders_clean["is_test"].value_counts())
+
+print("\nTest orders:",
+      (orders_clean["is_test"] == True).sum())
+
+print("Non-test orders:",
+      (orders_clean["is_test"] == False).sum())
+
+# Remove test orders
+orders_clean = orders_clean[
+    orders_clean["is_test"] == False
+].copy()
+
+print("\n--- After Removing Test Orders ---")
+print("Remaining orders:", len(orders_clean))
+
+# Check order statuses
+print("\n--- Order Status Check ---")
+
+print(orders_clean["status"].value_counts())
+
+# Inspect refunded orders
+refunds = orders_clean[orders_clean["status"] == "REFUNDED"]
+
+print("\n--- Refund Check ---")
+print(
+    refunds[["order_id", "status", "gmv", "discount", "delivery_fee"]]
+    .head(5)
+    .to_string(index=False)
+)
+# Match refunds to original orders
+refunds = orders_clean[
+    orders_clean["status"] == "REFUNDED"
+].copy()
+
+refunds["original_order_id"] = (
+    refunds["order_id"].str.replace(r"-R$", "", regex=True)
+)
+
+matched = refunds["original_order_id"].isin(
+    orders_clean["order_id"]
+)
+
+print("\n--- Refund Matching Check ---")
+print("Total refunds:", len(refunds))
+print("Matched refunds:", matched.sum())
+print("Unmatched refunds:", (~matched).sum())
+# Separate cancelled orders
+cancelled_orders = orders_clean[
+    orders_clean["status"] == "CANCELLED"
+].copy()
+
+# Keep delivered and refunded records for analysis
+analysis_orders = orders_clean[
+    orders_clean["status"].isin(["DELIVERED", "REFUNDED"])
+].copy()
+
+print("\n--- After Separating Cancellations ---")
+print("Cancelled orders:", len(cancelled_orders))
+print("Records for analysis:", len(analysis_orders))
+
+# Check timestamp formats
+print("\n--- Timestamp Check ---")
+
+print(analysis_orders.groupby("source_system")["created_at"].first())
+
+# Standardize timestamps to IST
+analysis_orders["created_at_ist"] = (
+    pd.to_datetime(
+        analysis_orders["created_at"],
+        format="mixed",
+        utc=True
+    )
+    .dt.tz_convert("Asia/Kolkata")
+)
+
+# Correct app timestamps, which are already local
+app_mask = analysis_orders["source_system"] == "app"
+
+analysis_orders.loc[app_mask, "created_at_ist"] = (
+    analysis_orders.loc[app_mask, "created_at_ist"]
+    - pd.Timedelta(hours=5, minutes=30)
+)
+
+print("\n--- Converted Timestamps ---")
+
+print(
+    analysis_orders[
+        ["source_system", "created_at", "created_at_ist"]
+    ].groupby("source_system").head(3).to_string(index=False)
+)
+
+# Step 26: Classify Night and Day orders
+
+analysis_orders["order_period"] = analysis_orders[
+    "created_at_ist"
+].dt.hour.apply(
+    lambda hour: "Night" if 0 <= hour < 4 else "Day"
+)
+
+# Filter orders since night delivery launch
+launch_date = pd.Timestamp(
+    "2026-09-28 00:00:00",
+    tz="Asia/Kolkata"
+)
+
+since_launch = analysis_orders[
+    analysis_orders["created_at_ist"] >= launch_date
+].copy()
+
+# Display Night and Day order counts
+print("\n--- Night and Day Orders Since Launch ---")
+
+print(since_launch["order_period"].value_counts())
+
+# Question 1: Total delivered orders after cleaning
+
+delivered_orders = orders_clean[
+    orders_clean["status"].str.upper() == "DELIVERED"
+]
+
+total_delivered = len(delivered_orders)
+
+print("\n--- Question 1 ---")
+print("Total Delivered Orders:", total_delivered)
+
+# Question 2: Net GMV by City
+# Standardize city names
+
+city_mapping = {
+    "bengaluru": "Bengaluru",
+    "bangalore": "Bengaluru",
+    "blr": "Bengaluru",
+    "mumbai": "Mumbai",
+    "bombay": "Mumbai",
+    "hyderabad": "Hyderabad",
+    "hyd": "Hyderabad",
+    "gurugram": "Gurugram",
+    "gurgaon": "Gurugram"
+}
+
+since_launch["city"] = (
+    since_launch["city"]
+    .str.strip()
+    .str.lower()
+    .map(city_mapping)
+)
+city_gmv = since_launch.groupby("city")["gmv"].sum()
+
+city_gmv = city_gmv.sort_values(ascending=False)
+
+print("\n--- Question 2: Net GMV by City ---")
+print(city_gmv)
+
+# Question 3: Night Order Percentage
+
+# Consider delivered orders only
+delivered_since_launch = since_launch[
+    since_launch["status"].str.upper() == "DELIVERED"
+].copy()
+
+total_orders = len(delivered_since_launch)
+
+night_orders = len(
+    delivered_since_launch[
+        delivered_since_launch["order_period"] == "Night"
+    ]
+)
+
+night_percentage = (night_orders / total_orders) * 100
+
+print("\n--- Question 3: Night Order Share ---")
+print("Total Delivered Orders:", total_orders)
+print("Night Orders:", night_orders)
+print("Night Order Percentage:", round(night_percentage, 2), "%")
+
+# Question 4: Average Order Value
+
+aov = delivered_since_launch.groupby(
+    "order_period"
+)["gmv"].mean()
+
+print("\n--- Question 4: Average Order Value ---")
+print(aov.round(2))
+# Question 5: On-time Delivery Percentage
+
+delivered_since_launch["on_time"] = (
+    delivered_since_launch["delivered_minutes"]
+    <= delivered_since_launch["promised_minutes"]
+)
+
+on_time_percentage = (
+    delivered_since_launch.groupby("order_period")["on_time"]
+    .mean() * 100
+)
+
+print("\n--- Question 5: On-time Delivery Percentage ---")
+print(on_time_percentage.round(2))
+
+# Question 6: Inspect cost-related data
+
+print("\n--- Order Columns ---")
+print(delivered_since_launch.columns.tolist())
+
+print("\n--- Rider Cost Columns ---")
+print(rider_cost.columns.tolist())
+
+print("\n--- Rider Cost Sample ---")
+print(rider_cost.head())
+
+# Step 33.2: Calculate Net Revenue
+
+delivered_since_launch["net_revenue"] = (
+    0.22 * (
+        delivered_since_launch["gmv"]
+        - delivered_since_launch["discount"]
+    )
+    + delivered_since_launch["delivery_fee"]
+)
+
+# Extract order hour in IST
+delivered_since_launch["order_hour"] = (
+    delivered_since_launch["created_at_ist"].dt.hour
+)
+
+# Map rider cost based on order hour
+rider_cost_map = rider_cost.set_index(
+    "hour"
+)["rider_cost_per_order"]
+
+delivered_since_launch["rider_cost"] = (
+    delivered_since_launch["order_hour"]
+    .map(rider_cost_map)
+)
+
+# Display sample results
+print("\n--- Net Revenue and Rider Cost ---")
+
+print(delivered_since_launch[
+    ["gmv", "discount", "delivery_fee",
+     "net_revenue", "order_hour", "rider_cost"]
+].head(10))
+
+# Check for missing rider costs
+print("\nMissing Rider Costs:",
+      delivered_since_launch["rider_cost"].isna().sum())
+
+# Step 6.2: Contribution Margin Before Store Costs
+
+delivered_since_launch["packaging_cost"] = 7
+
+delivered_since_launch["contribution_margin"] = (
+    delivered_since_launch["net_revenue"]
+    - delivered_since_launch["rider_cost"]
+    - delivered_since_launch["packaging_cost"]
+)
+
+print("\n--- Contribution Margin Sample ---")
+
+print(
+    delivered_since_launch[
+        ["order_period", "net_revenue",
+         "rider_cost", "packaging_cost",
+         "contribution_margin"]
+    ].head(10)
+)
+
+# Step 6.3: Inspect Store Data
+
+print("\n--- Store Columns ---")
+print(stores.columns.tolist())
+
+print("\n--- Store Sample ---")
+print(stores.head(10))
+
+print("\n--- Total Stores ---")
+print(len(stores))
+
+# Step 6.3: Night Store Operating Costs
+
+night_stores = stores[stores["night_enabled"] == True]
+
+print("\n--- Night Enabled Stores ---")
+print(len(night_stores))
+
+print("\n--- Night Stores by City ---")
+print(night_stores.groupby("city").size())
+
+# Calculate analysis period
+start_date = since_launch["created_at_ist"].min().date()
+end_date = since_launch["created_at_ist"].max().date()
+
+total_nights = (end_date - start_date).days + 1
+
+print("\n--- Analysis Period ---")
+print("Start Date:", start_date)
+print("End Date:", end_date)
+print("Total Nights:", total_nights)
+
+# Calculate total night operating cost
+night_store_cost = len(night_stores) * total_nights * 2300
+
+print("\n--- Total Night Store Cost ---")
+print("₹", night_store_cost)
+
+# Step 6.4: Day vs Night Contribution Margin
+
+margin_summary = delivered_since_launch.groupby(
+    "order_period"
+).agg(
+    total_orders=("order_id", "count"),
+    total_margin=("contribution_margin", "sum"),
+    avg_margin=("contribution_margin", "mean")
+)
+
+# Deduct night store operating costs
+margin_summary.loc["Night", "total_margin"] -= night_store_cost
+
+# Recalculate average margin per order
+margin_summary["avg_margin"] = (
+    margin_summary["total_margin"]
+    / margin_summary["total_orders"]
+)
+
+print("\n--- Day vs Night Margin ---")
+print(margin_summary.round(2))
+# Step 6.6: Save Margin Summary
+
+from pathlib import Path
+
+output_dir = Path("data/processed")
+output_dir.mkdir(parents=True, exist_ok=True)
+
+margin_summary.to_csv(
+    output_dir / "day_night_margin_summary.csv"
+)
+
+print("\n--- File Saved Successfully ---")
+print(output_dir / "day_night_margin_summary.csv")
+
+
+
+from pathlib import Path
+
+output_dir = Path("data/processed")
+output_dir.mkdir(parents=True, exist_ok=True)
+
+orders_clean.to_csv(
+    output_dir / "orders_clean.csv", index=False
+)
+
+since_launch.to_csv(
+    output_dir / "orders_since_launch.csv", index=False
+)
+
+delivered_since_launch.to_csv(
+    output_dir / "delivered_orders.csv", index=False
+)
+
+print("Cleaned datasets saved successfully!")
+
+========== 02_q1_analysis.py ==========
+import pandas as pd
+from pathlib import Path
+
+# Load cleaned orders
+orders = pd.read_csv("data/processed/orders_clean.csv")
+
+# Q1: Total Delivered Orders
+total_delivered = (orders["status"] == "DELIVERED").sum()
+
+print("--- Question 1 ---")
+print("Total Delivered Orders:", total_delivered)
+
+# Save results
+output_dir = Path("data/processed")
+output_dir.mkdir(parents=True, exist_ok=True)
+
+q1_summary = pd.DataFrame({
+    "metric": ["Total Delivered Orders"],
+    "value": [total_delivered]
+})
+
+q1_summary.to_csv(
+    output_dir / "q1_total_orders.csv",
+    index=False
+)
+
+print("Q1 results saved successfully!")
+
+========== 03_q2_analysis.py ==========
+
+import pandas as pd
+
+# Load orders since launch
+df = pd.read_csv("data/processed/orders_since_launch.csv")
+
+# Standardize city names
+city_mapping = {
+    "bengaluru": "Bengaluru",
+    "bangalore": "Bengaluru",
+    "blr": "Bengaluru",
+    "mumbai": "Mumbai",
+    "bombay": "Mumbai",
+    "hyderabad": "Hyderabad",
+    "hyd": "Hyderabad",
+    "gurugram": "Gurugram",
+    "gurgaon": "Gurugram"
+}
+
+df["city"] = (
+    df["city"]
+    .str.strip()
+    .str.lower()
+    .map(city_mapping)
+    .fillna(df["city"])
+)
+
+# Include delivered orders and their separate refund rows
+df = df[df["status"].isin(["DELIVERED", "REFUNDED"])].copy()
+
+# Calculate net GMV by city
+city_gmv = (
+    df.groupby("city")["gmv"]
+    .sum()
+    .reset_index(name="net_gmv")
+    .sort_values("net_gmv", ascending=False)
+)
+
+city_gmv["rank"] = range(1, len(city_gmv) + 1)
+
+print("\n--- Q2: Net GMV by City Since Launch ---")
+print(city_gmv.to_string(index=False))
+
+print("\nTotal Net GMV:", round(city_gmv["net_gmv"].sum(), 2))
+
+# Save results
+city_gmv.to_csv("data/processed/q2_net_gmv_by_city.csv", index=False)
+
+print("\nQ2 results saved successfully!")
+
+========== 04_q3_analysis.py ==========
+import pandas as pd
+from pathlib import Path
+
+# Load delivered orders
+orders = pd.read_csv(
+    "data/processed/delivered_orders.csv"
+)
+
+# Calculate total delivered orders
+total_orders = len(orders)
+
+# Calculate night orders
+night_orders = (
+    orders["order_period"] == "Night"
+).sum()
+
+# Calculate night order percentage
+night_percentage = (
+    night_orders / total_orders
+) * 100
+
+# Display results
+print("--- Q3: Night Order Percentage ---")
+print("Total Delivered Orders:", total_orders)
+print("Night Orders:", night_orders)
+print("Night Order Percentage:", round(night_percentage, 2), "%")
+
+# Save results
+output_dir = Path("data/processed")
+
+q3_summary = pd.DataFrame({
+    "total_orders": [total_orders],
+    "night_orders": [night_orders],
+    "night_percentage": [round(night_percentage, 2)]
+})
+
+q3_summary.to_csv(
+    output_dir / "q3_night_orders.csv",
+    index=False
+)
+
+print("Q3 results saved successfully!")
+
+========== 05_q4_analysis.py ==========
+import pandas as pd
+from pathlib import Path
+
+# Load delivered orders
+orders = pd.read_csv(
+    "data/processed/delivered_orders.csv"
+)
+
+# Calculate Average Order Value
+q4_summary = orders.groupby("order_period").agg(
+    total_orders=("order_id", "count"),
+    average_order_value=("gmv", "mean")
+).reset_index()
+
+# Round AOV
+q4_summary["average_order_value"] = (
+    q4_summary["average_order_value"].round(2)
+)
+
+# Display results
+print("--- Q4: Average Order Value ---")
+print(q4_summary)
+
+# Save results
+output_dir = Path("data/processed")
+
+q4_summary.to_csv(
+    output_dir / "q4_average_order_value.csv",
+    index=False
+)
+
+print("Q4 results saved successfully!")
+
+========== 06_q5_analysis.py ==========
+import pandas as pd
+from pathlib import Path
+
+# Load delivered orders
+orders = pd.read_csv(
+    "data/processed/delivered_orders.csv"
+)
+
+# Calculate on-time delivery
+orders["on_time"] = (
+    orders["delivered_minutes"]
+    <= orders["promised_minutes"]
+)
+
+# Calculate percentage by order period
+q5_summary = orders.groupby("order_period").agg(
+    total_orders=("order_id", "count"),
+    on_time_percentage=("on_time", "mean")
+).reset_index()
+
+# Convert to percentage
+q5_summary["on_time_percentage"] = (
+    q5_summary["on_time_percentage"] * 100
+).round(2)
+
+# Display results
+print("--- Q5: On-Time Delivery Percentage ---")
+print(q5_summary)
+
+# Save results
+output_dir = Path("data/processed")
+
+q5_summary.to_csv(
+    output_dir / "q5_on_time_delivery.csv",
+    index=False
+)
+
+print("Q5 results saved successfully!")
+
+========== 07_q6_analysis.py ==========
+
+import pandas as pd
+from pathlib import Path
+
+# ==========================================
+# STEP 1: LOAD DATASETS
+# ==========================================
+
+orders = pd.read_csv("data/processed/orders_since_launch.csv")
+rider_cost = pd.read_csv("data/raw/cost_rider_by_hour.csv")
+stores = pd.read_csv("data/raw/stores.csv")
+
+# Convert timestamps to IST
+orders["created_at_ist"] = (
+    pd.to_datetime(orders["created_at_ist"], utc=True)
+    .dt.tz_convert("Asia/Kolkata")
+)
+
+# Keep delivered orders only
+orders = orders[
+    orders["status"].str.upper() == "DELIVERED"
+].copy()
+
+print("Delivered orders since launch:", len(orders))
+
+# ==========================================
+# STEP 2: CALCULATE NET REVENUE
+# ==========================================
+
+orders["net_revenue"] = (
+    0.22 * (orders["gmv"] - orders["discount"])
+    + orders["delivery_fee"]
+)
+
+orders["order_hour"] = orders["created_at_ist"].dt.hour
+
+# ==========================================
+# STEP 3: CALCULATE RIDER COST
+# ==========================================
+
+rider_cost_map = rider_cost.set_index(
+    "hour"
+)["rider_cost_per_order"]
+
+orders["rider_cost"] = orders["order_hour"].map(rider_cost_map)
+
+if orders["rider_cost"].isna().any():
+    raise ValueError("Some orders have missing rider costs.")
+
+# ==========================================
+# STEP 4: ORDER-LEVEL CONTRIBUTION
+# ==========================================
+
+orders["packaging_cost"] = 7.0
+
+orders["contribution_margin"] = (
+    orders["net_revenue"]
+    - orders["rider_cost"]
+    - orders["packaging_cost"]
+)
+
+# ==========================================
+# STEP 5: NIGHT STORE OPERATING COST
+# ==========================================
+
+night_stores = stores[
+    stores["night_enabled"].astype(str).str.lower() == "true"
+].copy()
+
+start_date = orders["created_at_ist"].min().date()
+end_date = orders["created_at_ist"].max().date()
+
+total_nights = (end_date - start_date).days + 1
+
+cost_per_store_per_night = 2300.0
+
+# Count night-enabled stores by city
+stores_by_city = (
+    night_stores.groupby("city")["store_id"].count()
+)
+
+# Include every night-enabled store-night,
+# including store-nights with zero orders.
+night_store_cost_by_city = (
+    stores_by_city * total_nights * cost_per_store_per_night
+)
+
+total_night_store_cost = night_store_cost_by_city.sum()
+
+print("\n--- Night Store Cost ---")
+print("Analysis nights:", total_nights)
+print("Night-enabled stores:", len(night_stores))
+print("Total night store cost: ₹", total_night_store_cost)
+
+# ==========================================
+# STEP 6: DAY VS NIGHT CONTRIBUTION MARGIN
+# ==========================================
+
+margin_summary = orders.groupby("order_period").agg(
+    total_orders=("order_id", "count"),
+    total_margin=("contribution_margin", "sum")
+)
+
+# Deduct fixed night store operating costs
+margin_summary.loc["Night", "total_margin"] -= total_night_store_cost
+
+margin_summary["avg_margin"] = (
+    margin_summary["total_margin"]
+    / margin_summary["total_orders"]
+)
+
+# ==========================================
+# STEP 7: DISPLAY RESULTS
+# ==========================================
+
+print("\n--- Q6: Day vs Night Profitability ---")
+print(margin_summary.round(2).to_string())
+
+# ==========================================
+# STEP 8: SAVE RESULTS
+# ==========================================
+
+output_dir = Path("data/processed")
+output_dir.mkdir(parents=True, exist_ok=True)
+
+margin_summary.to_csv(
+    output_dir / "q6_contribution_margin.csv"
+)
+
+print("\nQ6 results saved successfully!")
+
+========== 08_q7_analysis.py ==========
+
+import pandas as pd
+from pathlib import Path
+
+# ==========================================
+# STEP 1: LOAD DATASETS
+# ==========================================
+
+orders = pd.read_csv("data/processed/orders_since_launch.csv")
+rider_cost = pd.read_csv("data/raw/cost_rider_by_hour.csv")
+stores = pd.read_csv("data/raw/stores.csv")
+
+# Convert timestamps to IST
+orders["created_at_ist"] = pd.to_datetime(
+    orders["created_at_ist"], utc=True
+).dt.tz_convert("Asia/Kolkata")
+
+# Keep delivered orders only
+orders = orders[
+    orders["status"].str.upper() == "DELIVERED"
+].copy()
+
+print("Delivered orders since launch:", len(orders))
+
+# ==========================================
+# STEP 2: CALCULATE ANALYSIS PERIOD
+# ==========================================
+
+start_date = orders["created_at_ist"].min().date()
+end_date = orders["created_at_ist"].max().date()
+
+total_nights = (end_date - start_date).days + 1
+
+print("Analysis nights:", total_nights)
+
+# ==========================================
+# STEP 3: SELECT NIGHT ORDERS
+# ==========================================
+
+night_orders = orders[
+    orders["order_period"] == "Night"
+].copy()
+
+# ==========================================
+# STEP 4: NORMALIZE CITY NAMES
+# ==========================================
+
+city_mapping = {
+    "bengaluru": "Bengaluru",
+    "bangalore": "Bengaluru",
+    "blr": "Bengaluru",
+    "mumbai": "Mumbai",
+    "bombay": "Mumbai",
+    "hyderabad": "Hyderabad",
+    "hyd": "Hyderabad",
+    "gurugram": "Gurugram",
+    "gurgaon": "Gurugram"
+}
+
+night_orders["city"] = (
+    night_orders["city"]
+    .astype(str)
+    .str.strip()
+    .str.lower()
+    .map(city_mapping)
+    .fillna(night_orders["city"])
+)
+
+stores["city"] = (
+    stores["city"]
+    .astype(str)
+    .str.strip()
+    .str.lower()
+    .map(city_mapping)
+    .fillna(stores["city"])
+)
+
+# ==========================================
+# STEP 5: CALCULATE RIDER COST
+# ==========================================
+
+night_orders["hour"] = night_orders["created_at_ist"].dt.hour
+
+rider_cost_map = rider_cost.set_index(
+    "hour"
+)["rider_cost_per_order"]
+
+night_orders["rider_cost"] = (
+    night_orders["hour"].map(rider_cost_map)
+)
+
+if night_orders["rider_cost"].isna().any():
+    raise ValueError("Some night orders have missing rider costs.")
+
+print("Missing rider costs:", night_orders["rider_cost"].isna().sum())
+
+# ==========================================
+# STEP 6: CALCULATE VARIABLE CONTRIBUTION
+# ==========================================
+
+night_orders["net_revenue"] = (
+    0.22 * (night_orders["gmv"] - night_orders["discount"])
+    + night_orders["delivery_fee"]
+)
+
+night_orders["packaging_cost"] = 7.0
+
+night_orders["contribution_margin"] = (
+    night_orders["net_revenue"]
+    - night_orders["rider_cost"]
+    - night_orders["packaging_cost"]
+)
+
+# ==========================================
+# STEP 7: CITY-WISE VARIABLE MARGIN
+# ==========================================
+
+city_margin = night_orders.groupby("city").agg(
+    night_orders=("order_id", "count"),
+    variable_margin=("contribution_margin", "sum")
+).reset_index()
+
+# ==========================================
+# STEP 8: NIGHT-ENABLED STORES BY CITY
+# ==========================================
+
+night_stores = stores[
+    stores["night_enabled"]
+    .astype(str)
+    .str.strip()
+    .str.lower()
+    .isin(["true", "1", "yes"])
+]
+
+store_counts = (
+    night_stores.groupby("city")["store_id"]
+    .count()
+    .reset_index(name="night_enabled_stores")
+)
+
+# ==========================================
+# STEP 9: CALCULATE FIXED NIGHT STORE COST
+# ==========================================
+
+city_margin = city_margin.merge(
+    store_counts,
+    on="city",
+    how="left"
+)
+
+city_margin["night_enabled_stores"] = (
+    city_margin["night_enabled_stores"].fillna(0)
+)
+
+city_margin["store_operating_cost"] = (
+    city_margin["night_enabled_stores"]
+    * total_nights
+    * 2300.0
+)
+
+# ==========================================
+# STEP 10: FINAL CONTRIBUTION MARGIN
+# ==========================================
+
+city_margin["total_margin"] = (
+    city_margin["variable_margin"]
+    - city_margin["store_operating_cost"]
+)
+
+city_margin["margin_per_night_order"] = (
+    city_margin["total_margin"]
+    / city_margin["night_orders"]
+)
+
+# Sort from most negative to least negative
+city_margin = city_margin.sort_values(
+    "margin_per_night_order"
+)
+
+# ==========================================
+# STEP 11: DISPLAY AND SAVE RESULTS
+# ==========================================
+
+output_dir = Path("data/processed")
+output_dir.mkdir(parents=True, exist_ok=True)
+
+city_margin.to_csv(
+    output_dir / "q7_city_night_margin.csv",
+    index=False
+)
+
+print("\n--- Q7: City-wise Night Contribution Margin ---")
+print(city_margin.round(2).to_string(index=False))
+
+print("\nQ7 results saved successfully!")
+
+========== 09_q8_analysis.py ==========
+import pandas as pd
+
+# 1. Load dataset
+orders = pd.read_csv("data/processed/orders_since_launch.csv")
+
+# 2. Filter night orders
+night_orders = orders[
+    orders["order_period"] == "Night"
+].copy()
+
+# 3. Count night orders per customer
+customer_orders = (
+    night_orders.groupby("customer_id")
+    .size()
+    .reset_index(name="night_order_count")
+)
+
+# 4. Calculate total customers and repeat customers
+total_night_customers = len(customer_orders)
+
+repeat_customers = (
+    customer_orders["night_order_count"] >= 2
+).sum()
+
+# 5. Calculate night repeat rate
+repeat_rate = (
+    repeat_customers / total_night_customers
+) * 100
+
+# 6. Display results
+print("\n--- Q8: Night Repeat Rate ---")
+print("Total customers with at least one night order:", total_night_customers)
+print("Customers with 2 or more night orders:", repeat_customers)
+print(f"Night repeat rate: {repeat_rate:.2f}%")
+
+# 7. Save results
+q8_result = pd.DataFrame({
+    "total_night_customers": [total_night_customers],
+    "repeat_customers": [repeat_customers],
+    "night_repeat_rate": [round(repeat_rate, 2)]
+})
+
+q8_result.to_csv(
+    "data/processed/q8_night_repeat_rate.csv",
+    index=False
+)
+
+print("\nQ8 results saved successfully!")
+
+========== 10_q9_analysis.py ==========
+import pandas as pd
+
+# 1. Load orders since launch
+orders = pd.read_csv("data/processed/orders_since_launch.csv")
+
+# 2. Separate delivered and refunded records
+delivered = orders[orders["status"] == "DELIVERED"].copy()
+refunded = orders[orders["status"] == "REFUNDED"].copy()
+
+# 3. Calculate GMV by order period
+gmv = delivered.groupby("order_period")["gmv"].sum()
+
+# 4. Calculate refunded GMV by order period
+refund_gmv = (
+    refunded.groupby("order_period")["gmv"]
+    .sum()
+    .abs()
+)
+
+# 5. Combine results
+summary = pd.DataFrame({
+    "total_gmv": gmv,
+    "refunded_gmv": refund_gmv
+}).fillna(0)
+
+# 6. Calculate refund rate
+summary["refund_rate"] = (
+    summary["refunded_gmv"] / summary["total_gmv"]
+) * 100
+
+# 7. Display results
+print("\n--- Q9: Refund GMV Rate ---")
+print(summary.to_string())
+
+# 8. Save results
+summary.to_csv(
+    "data/processed/q9_refund_rate.csv"
+)
+
+print("\nQ9 results saved successfully!")
+
+========== 11_q10_analysis.py ==========
+
+import pandas as pd
+
+# Load raw orders
+orders = pd.read_csv("data/raw/orders.csv")
+
+# Remove exact duplicate rows
+orders_exact = orders.drop_duplicates().copy()
+
+exact_duplicates_removed = len(orders) - len(orders_exact)
+
+# Remove additional duplicate order IDs
+orders_final = (
+    orders_exact
+    .assign(priority=orders_exact["source_system"].map(
+        {"app": 0, "legacy_pos": 1}
+    ).fillna(2))
+    .sort_values("priority", kind="stable")
+    .drop_duplicates(subset="order_id", keep="first")
+    .drop(columns="priority")
+)
+
+additional_duplicates_removed = len(orders_exact) - len(orders_final)
+
+total_duplicates_removed = len(orders) - len(orders_final)
+
+print("\n--- Q10: Duplicate Order Rows Removed ---")
+print("Raw rows:", len(orders))
+print("Exact duplicates removed:", exact_duplicates_removed)
+print("Additional duplicate IDs removed:", additional_duplicates_removed)
+print("Total rows removed:", total_duplicates_removed)
+print("Final rows:", len(orders_final))
+
+# Save results
+result = pd.DataFrame({
+    "raw_rows": [len(orders)],
+    "exact_duplicates_removed": [exact_duplicates_removed],
+    "additional_duplicates_removed": [additional_duplicates_removed],
+    "total_rows_removed": [total_duplicates_removed],
+    "final_rows": [len(orders_final)]
+})
+
+result.to_csv("data/processed/q10_duplicate_orders.csv", index=False)
+
+print("\nQ10 results saved successfully!")
+
+========== 12_q11_analysis.py ==========
+import pandas as pd
+
+# 1. Load original orders dataset
+orders = pd.read_csv("data/raw/orders.csv")
+
+# 2. Count timestamps ending with UTC indicator Z
+utc_rows = orders["created_at"].astype(str).str.endswith("Z").sum()
+
+# 3. Display results
+print("\n--- Q11: UTC Timestamp Analysis ---")
+print("Total raw rows:", len(orders))
+print("Rows with UTC timestamps:", utc_rows)
+
+# 4. Save results
+q11_result = pd.DataFrame({
+    "total_raw_rows": [len(orders)],
+    "utc_timestamp_rows": [utc_rows]
+})
+
+q11_result.to_csv(
+    "data/processed/q11_utc_timestamps.csv",
+    index=False
+)
+
+print("\nQ11 results saved successfully!")
+
+========== 13_q12_analysis.py ==========
+import pandas as pd
+
+# 1. Load datasets
+orders = pd.read_csv("data/processed/delivered_orders.csv")
+experiment = pd.read_csv("data/raw/experiment_assignment.csv")
+
+# 2. Filter night orders
+night_orders = orders[
+    (orders["order_period"] == "Night") &
+    (orders["status"] == "DELIVERED")
+].copy()
+
+# 3. Count night orders per customer
+customer_night_orders = (
+    night_orders.groupby("customer_id")
+    .size()
+    .reset_index(name="night_orders")
+)
+
+# 4. Merge experiment assignments with night orders
+experiment_results = experiment.merge(
+    customer_night_orders,
+    on="customer_id",
+    how="left"
+)
+
+experiment_results["night_orders"] = (
+    experiment_results["night_orders"].fillna(0)
+)
+
+# 5. Calculate group-wise results
+summary = experiment_results.groupby("experiment_group").agg(
+    assigned_users=("customer_id", "nunique"),
+    total_night_orders=("night_orders", "sum")
+).reset_index()
+
+# 6. Calculate night orders per assigned user
+summary["night_orders_per_user"] = (
+    summary["total_night_orders"] /
+    summary["assigned_users"]
+)
+
+# 7. Calculate percentage lift
+free_delivery_rate = summary.loc[
+    summary["experiment_group"] == "free_delivery",
+    "night_orders_per_user"
+].iloc[0]
+
+control_rate = summary.loc[
+    summary["experiment_group"] == "control",
+    "night_orders_per_user"
+].iloc[0]
+
+percentage_lift = (
+    (free_delivery_rate - control_rate) /
+    control_rate
+) * 100
+
+# 8. Display results
+print("\n--- Q12: Free Delivery Experiment ---")
+print(summary.to_string(index=False))
+
+print(f"\nFree delivery night orders per user: {free_delivery_rate:.4f}")
+print(f"Control night orders per user: {control_rate:.4f}")
+print(f"Percentage lift: {percentage_lift:.2f}%")
+
+# 9. Save results
+summary.to_csv(
+    "data/processed/q12_experiment_results.csv",
+    index=False
+)
+
+print("\nQ12 results saved successfully!")
+
+========== ALL QUESTION RESULTS ==========
+
+========== q1_total_orders.csv ==========
+metric,value
+Total Delivered Orders,316981
+
+========== q10_duplicate_orders.csv ==========
+raw_rows,exact_duplicates_removed,additional_duplicates_removed,total_rows_removed,final_rows
+340249,1133,2569,3702,336547
+
+========== q11_utc_timestamps.csv ==========
+total_raw_rows,utc_timestamp_rows
+340249,102224
+
+========== q12_experiment_results.csv ==========
+experiment_group,assigned_users,total_night_orders,night_orders_per_user
+control,20902,13589.0,0.6501291742416994
+free_delivery,21098,15754.0,0.74670584889563
+
+========== q2_city_gmv_old.csv ==========
+city,net_gmv
+Bengaluru,32119888.75
+Mumbai,29161024.59
+Gurugram,17013914.02
+Hyderabad,16812980.89
+
+========== q2_net_gmv_by_city.csv ==========
+city,net_gmv,rank
+Bengaluru,32119888.75,1
+Mumbai,29161024.59,2
+Gurugram,17013914.02,3
+Hyderabad,16812980.89,4
+
+========== q3_night_orders.csv ==========
+total_orders,night_orders,night_percentage
+173726,29343,16.89
+
+========== q4_average_order_value.csv ==========
+order_period,total_orders,average_order_value
+Day,144383,575.3
+Night,29343,475.08
+
+========== q5_on_time_delivery.csv ==========
+order_period,total_orders,on_time_percentage
+Day,144383,66.58
+Night,29343,80.31
+
+========== q6_contribution_margin.csv ==========
+order_period,total_orders,total_margin,avg_margin
+Day,144383,14030313.7592,97.17427785265578
+Night,29343,-631513.4295999999,-21.521774515216574
+
+========== q7_city_night_margin.csv ==========
+city,night_orders,variable_margin,night_enabled_stores,store_operating_cost,total_margin,margin_per_night_order
+Hyderabad,5061,251303.8256,4,515200.0,-263896.1744,-52.14308919185932
+Gurugram,5239,249820.0482,4,515200.0,-265379.95180000004,-50.654695896163396
+Mumbai,8973,430778.4194,4,515200.0,-84421.58059999999,-9.40840082469631
+Bengaluru,10070,497384.2772,4,515200.0,-17815.72279999999,-1.769187964250247
+
+========== q8_night_repeat_rate.csv ==========
+total_night_customers,repeat_customers,night_repeat_rate
+10107,7767,76.85
+
+========== q9_refund_rate.csv ==========
+order_period,total_gmv,refunded_gmv,refund_rate
+Day,83063651.18,1378884.67,1.6600337818186428
+Night,13940154.26,517112.52,3.7095179174868043
+
+========== COST SHEET ==========
+{
+ "gross_margin_on_goods": 0.22,
+ "packaging_cost_per_order": 7.0,
+ "night_store_cost_per_store_per_night_inr": 2300.0,
+ "notes": "Net revenue = 22% of (GMV - discount) + delivery fee. Night store cost applies to night-enabled stores for every night (00:00-04:00 IST) since launch, spread over that store-night's orders."
+}
+
+========== README ==========
+
+# Zippto Night Owl: Business Performance Analysis
+
+## Project Overview
+
+Zippto is a food delivery platform that launched night delivery services between 12 AM and 4 AM IST on September 28, 2026.
+
+This project analyzes 16 weeks of order data to understand night delivery performance, customer behavior, revenue, refunds, delivery efficiency, and contribution margins.
+
+The objective is to answer 12 business questions and identify opportunities to improve night delivery profitability.
+
+## Business Problem
+
+The business wants to understand:
+
+- How night delivery performs compared with day delivery.
+- Which cities generate the highest net GMV.
+- Whether customers repeat night orders.
+- Whether free delivery improves night order activity.
+- Whether night operations are financially sustainable.
+
+## Tools and Technologies
+
+- Python
+- Pandas
+- NumPy
+- Matplotlib
+- Git and GitHub
+- VS Code
+
+## Dataset
+
+The project uses the following datasets:
+
+- orders.csv
+- customers.csv
+- stores.csv
+- riders.csv
+- experiment_assignment.csv
+- cost_sheet.json
+- cost_rider_by_hour.csv
+
+## Data Cleaning and Preparation
+
+The following steps were performed:
+
+1. Loaded all seven datasets.
+2. Checked missing values and duplicate records.
+3. Removed 1,133 exact duplicate rows.
+4. Removed another 2,569 duplicate order ID rows.
+5. Removed test orders.
+6. Standardized city names.
+7. Converted timestamps into IST.
+8. Classified orders into Day and Night.
+9. Filtered records from the night delivery launch date.
+10. Separated delivered orders and refund records.
+
+## Business Questions and Key Findings
+
+| Question | Analysis | Result |
+|---|---|---|
+| Q1 | Total delivered orders after cleaning | 316,981 |
+| Q2 | Net GMV since launch | ₹9.51 crore |
+| Q3 | Night order share | 16.89% |
+| Q4 | Day vs Night AOV | ₹575.30 vs ₹475.08 |
+| Q5 | Day vs Night on-time delivery | 66.58% vs 80.31% |
+| Q6 | Day vs Night contribution margin/order | ₹97.17 vs -₹22.78 |
+| Q7 | City with most negative night margin/order | Hyderabad (-₹53.96) |
+| Q8 | Night customer repeat rate | 76.85% |
+| Q9 | Day vs Night refund rate | 1.66% vs 3.71% |
+| Q10 | Duplicate rows removed | 3,702 |
+| Q11 | Raw rows with UTC timestamps | 102,224 |
+| Q12 | Free-delivery experiment lift | 14.85% |
+
+## City-wise Net GMV
+
+| City | Net GMV |
+|---|---:|
+| Bengaluru | ₹3,21,19,888.75 |
+| Mumbai | ₹2,91,61,024.59 |
+| Gurugram | ₹1,70,13,914.02 |
+| Hyderabad | ₹1,68,12,980.89 |
+
+## Key Business Insights
+
+- Night orders account for 16.89% of delivered orders since launch.
+- Night delivery has a higher on-time delivery rate than day delivery.
+- Night average order value is lower than day average order value.
+- Night contribution margin is negative, indicating a profitability challenge.
+- Hyderabad has the most negative contribution margin per night order.
+- Night customers show a strong repeat rate of 76.85%.
+- Night refund rate is higher than day refund rate.
+- The free-delivery experiment group generated 14.85% more night orders per assigned user than the control group.
+
+## Project Structure
+
+```text
+zippto-night-owl-analysis/
+│
+├── data/
+│   ├── raw/
+│   └── processed/
+│
+├── scripts/
+│   ├── 01_data_loading_cleaning.py
+│   ├── 02_q1_analysis.py
+│   ├── 03_q2_analysis.py
+│   ├── ...
+│   └── 13_q12_analysis.py
+│
+├── README.md
+└── .gitignore
+```
+
+## How to Run the Project
+
+1. Clone the repository.
+2. Install Python and Pandas.
+3. Install dependencies:
+
+```bash
+pip install pandas numpy matplotlib
+```
+
+4. Run the data cleaning script:
+
+```bash
+python scripts/01_data_loading_cleaning.py
+```
+
+5. Run individual question analysis scripts from the scripts folder.
+
+## Conclusion
+
+The analysis shows that night delivery has promising customer retention and delivery performance, but faces profitability challenges due to lower order value, higher refund rates, and night operating costs.
+
+The business should focus on improving night order economics, reducing refunds, and optimizing store operating costs.
+
+========== VALIDATION FILE CREATED ==========
