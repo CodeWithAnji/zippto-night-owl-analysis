@@ -451,121 +451,23 @@ margin_summary.to_csv(
 print("\n--- File Saved Successfully ---")
 print(output_dir / "day_night_margin_summary.csv")
 
-# ==========================================
-# SAVE BUSINESS QUESTION RESULTS: Q1 TO Q5
-# ==========================================
+
 
 from pathlib import Path
-import pandas as pd
 
 output_dir = Path("data/processed")
 output_dir.mkdir(parents=True, exist_ok=True)
 
-
-# Q1: Total Delivered Orders
-
-q1_summary = pd.DataFrame({
-    "metric": ["Total Delivered Orders"],
-    "value": [
-        (orders_clean["status"] == "DELIVERED").sum()
-    ]
-})
-
-q1_summary.to_csv(
-    output_dir / "q1_total_orders.csv",
-    index=False
+orders_clean.to_csv(
+    output_dir / "orders_clean.csv", index=False
 )
 
-
-# Q2: Net GMV by City
-
-q2_summary = since_launch.groupby("city").agg(
-    net_gmv=("gmv", "sum")
-).reset_index()
-
-q2_summary.to_csv(
-    output_dir / "q2_city_gmv.csv",
-    index=False
+since_launch.to_csv(
+    output_dir / "orders_since_launch.csv", index=False
 )
 
-
-# Q3: Night Order Percentage
-
-total_orders = len(delivered_since_launch)
-
-night_orders = (
-    delivered_since_launch["order_period"] == "Night"
-).sum()
-
-q3_summary = pd.DataFrame({
-    "total_orders": [total_orders],
-    "night_orders": [night_orders],
-    "night_percentage": [
-        round(night_orders / total_orders * 100, 2)
-    ]
-})
-
-q3_summary.to_csv(
-    output_dir / "q3_night_orders.csv",
-    index=False
+delivered_since_launch.to_csv(
+    output_dir / "delivered_orders.csv", index=False
 )
 
-
-# Q4: Average Order Value - Day vs Night
-
-q4_summary = delivered_since_launch.groupby(
-    "order_period"
-).agg(
-    total_orders=("order_id", "count"),
-    average_order_value=("gmv", "mean")
-).reset_index()
-
-q4_summary["average_order_value"] = (
-    q4_summary["average_order_value"].round(2)
-)
-
-q4_summary.to_csv(
-    output_dir / "q4_average_order_value.csv",
-    index=False
-)
-
-
-# Q5: On-Time Delivery Percentage
-
-q5_summary = delivered_since_launch.groupby(
-    "order_period"
-).agg(
-    total_orders=("order_id", "count"),
-    on_time_percentage=("on_time", "mean")
-).reset_index()
-
-q5_summary["on_time_percentage"] = (
-    q5_summary["on_time_percentage"] * 100
-).round(2)
-
-q5_summary.to_csv(
-    output_dir / "q5_on_time_delivery.csv",
-    index=False
-)
-
-
-# ==========================================
-# DISPLAY ALL RESULTS
-# ==========================================
-
-print("\n--- Q1: Total Orders ---")
-print(q1_summary)
-
-print("\n--- Q2: City GMV ---")
-print(q2_summary)
-
-print("\n--- Q3: Night Orders ---")
-print(q3_summary)
-
-print("\n--- Q4: Average Order Value ---")
-print(q4_summary)
-
-print("\n--- Q5: On-Time Delivery ---")
-print(q5_summary)
-
-print("\nAll Q1 to Q5 results saved successfully!")
+print("Cleaned datasets saved successfully!")
