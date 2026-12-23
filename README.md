@@ -164,11 +164,7 @@ python scripts/01_data_loading_cleaning.py
 
 Run the required analysis scripts from the scripts folder.
 
-### Step 6: Run the corrected Q9 analysis
 
-```bash
-python scripts/check_q9_refunds.py
-```
 
 ## Conclusion
 
